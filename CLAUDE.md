@@ -45,8 +45,8 @@ CPU   grafico storico   1.25/8               Processi                     0.68
 GPU   grafico storico   1.25/8
 DRAM  lettura/scrittura 1.0/8
 MEM   usata+swap+GPU    1.5/8
-Network & Disk + SSD    1.5/8
-Power | sparkline watt  1.5/8                Ventole | Temperature        0.32
+Network & Disk + SSD    1.375/8
+Power | sparkline watt  1.625/8               Ventole | Temperature        0.32
 ```
 
 - **CPU/GPU**: `cpuHistoryChart`/`gpuHistoryChart` con il titolo preso da `cpuGauge.Title`/`gpuGauge.Title`

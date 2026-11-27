@@ -117,8 +117,8 @@ func setChidaLayoutGrid() {
 				ui.NewRow(1.25/8, chidaGPU),
 				ui.NewRow(1.0/8, chidaBW),
 				ui.NewRow(1.5/8, chidaMem),
-				ui.NewRow(1.5/8, chidaNetSSD{NetworkInfo}),
-				ui.NewRow(1.5/8,
+				ui.NewRow(1.375/8, chidaNetSSD{NetworkInfo}), // ~1 riga in meno a 64 righe
+				ui.NewRow(1.625/8,
 					ui.NewCol(1.0/2, PowerChart),
 					ui.NewCol(1.0/2, sparklineGroup),
 				),
