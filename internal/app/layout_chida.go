@@ -31,12 +31,58 @@ static long long chidaGPUMemBytes(void) {
 	IOObjectRelease(it);
 	return total;
 }
+
+#include <IOKit/IOCFPlugIn.h>
+#include <IOKit/storage/nvme/NVMeSMARTLibExternal.h>
+
+typedef struct { int warn, spare, thr, used; unsigned long long written, media; } chidaSmart;
+
+// SMART NVMe (log 0x02) con il plugin di Apple, come smartctl. smartctl apre il plugin sul
+// controller e senza root fallisce; sul nodo che dichiara "NVMe SMART Capable"
+// (IOEmbeddedNVMeBlockDevice) funziona da utente normale.
+// shortcut: prende il primo disco NVMe trovato (l'interno sui Mac Apple silicon); con più dischi NVMe scegliere per BSD name.
+static int chidaReadSMART(chidaSmart *o) {
+	CFMutableDictionaryRef m = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFMutableDictionaryRef p = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionarySetValue(p, CFSTR(kIOPropertyNVMeSMARTCapableKey), kCFBooleanTrue);
+	CFDictionarySetValue(m, CFSTR(kIOPropertyMatchKey), p);
+	CFRelease(p);
+	io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, m); // consuma m
+	if (!s) return -1;
+	IOCFPlugInInterface **pi = NULL;
+	SInt32 score;
+	int ret = IOCreatePlugInInterfaceForService(s, kIONVMeSMARTUserClientTypeID, kIOCFPlugInInterfaceID, &pi, &score);
+	if (ret == KERN_SUCCESS && pi) {
+		ret = -2;
+		IONVMeSMARTInterface **si = NULL;
+		if ((*pi)->QueryInterface(pi, CFUUIDGetUUIDBytes(kIONVMeSMARTInterfaceID), (LPVOID *)&si) == S_OK && si) {
+			NVMeSMARTData d;
+			ret = (*si)->SMARTReadData(si, &d);
+			if (ret == kIOReturnSuccess) {
+				o->warn = d.CRITICAL_WARNING;
+				o->spare = d.AVAILABLE_SPARE;
+				o->thr = d.AVAILABLE_SPARE_THRESHOLD;
+				o->used = d.PERCENTAGE_USED;
+				o->written = d.DATA_UNITS_WRITTEN[0]; // parte bassa dei 128 bit: basta fino a 9 ZB
+				o->media = d.MEDIA_ERRORS[0];
+			}
+			(*si)->Release(si);
+		}
+		IODestroyPlugInInterface(pi);
+	}
+	IOObjectRelease(s);
+	return ret;
+}
 */
 import "C"
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	ui "github.com/metaspartan/gotui/v5"
 	w "github.com/metaspartan/gotui/v5/widgets"
@@ -47,6 +93,7 @@ const LayoutChida = "chida"
 func init() {
 	layoutOrder = append([]string{LayoutChida}, layoutOrder...) // primo con "l"
 	namedLayoutSetters[LayoutChida] = setChidaLayoutGrid
+	chidaSSDRead() // prima di upstream: vedi chidaSSDRead
 }
 
 var chidaCPU, chidaGPU, chidaBW, chidaMem *tailChart
@@ -70,8 +117,8 @@ func setChidaLayoutGrid() {
 				ui.NewRow(1.25/8, chidaGPU),
 				ui.NewRow(1.0/8, chidaBW),
 				ui.NewRow(1.5/8, chidaMem),
-				ui.NewRow(1.0/8, NetworkInfo),
-				ui.NewRow(2.0/8,
+				ui.NewRow(1.5/8, chidaNetSSD{NetworkInfo}),
+				ui.NewRow(1.5/8,
 					ui.NewCol(1.0/2, PowerChart),
 					ui.NewCol(1.0/2, sparklineGroup),
 				),
@@ -217,4 +264,147 @@ func chidaTempText(int) (string, string) {
 	lines := []string{fmt.Sprintf("[fanboost max](fg:%s,mod:bold)  CPU %s  GPU %s  MEM %s  SSD %s  BAT %s", tc, t(cpu), t(gpu), t(mem), t(ssd), t(bat)), ""}
 	lines = append(lines, buildGroupedTempLines(lastCPUMetrics.TempSensors, tc)...)
 	return "Temperature", strings.Join(lines, "\n")
+}
+
+// chidaNetSSD è il pannello Network & Disk di upstream con due righe SSD in fondo.
+// Upstream riscrive Text a ogni campione: le righe si aggiungono solo durante il disegno.
+type chidaNetSSD struct{ *w.Paragraph }
+
+func (p chidaNetSSD) Draw(buf *ui.Buffer) {
+	orig := p.Text
+	p.Text = orig + "\n" + chidaSSDText()
+	p.Paragraph.Draw(buf)
+	p.Text = orig
+}
+
+// ssdSnap è una foto del contatore SMART delle scritture (1 unità = 512000 byte).
+type ssdSnap struct {
+	T int64  `json:"t"` // unix
+	W uint64 `json:"w"`
+}
+
+const ssdUnit = 512000
+
+var chidaSSD struct {
+	at    time.Time
+	ok    bool // almeno una lettura riuscita: si mostrano gli ultimi valori buoni
+	fresh bool // lettura nuova da salvare nello storico
+	err   C.int
+	s     C.chidaSmart
+	hist  []ssdSnap
+}
+
+// chidaSSDRead legge SMART al massimo una volta al minuto (valori lenti).
+// Bug di upstream: readNVMeSMARTTemps non chiude il plugin, che accetta una sola connessione,
+// quindi dopo la sua prima lettura SMART resta occupato (0xe00002be) per tutti finché mactop è aperto,
+// smartctl compreso. Per questo la prima lettura parte in init(), prima di upstream; se poi upstream
+// viene corretto, le letture successive tornano a funzionare da sole.
+func chidaSSDRead() {
+	s := &chidaSSD
+	s.at = time.Now()
+	var d C.chidaSmart
+	if s.err = C.chidaReadSMART(&d); s.err == 0 {
+		s.s, s.ok, s.fresh = d, true, true
+	}
+}
+
+func chidaSSDText() string {
+	s := &chidaSSD
+	if time.Since(s.at) >= time.Minute {
+		chidaSSDRead()
+	}
+	if s.fresh {
+		s.hist = chidaRecordSnap(s.hist, ssdSnap{s.at.Unix(), uint64(s.s.written)})
+		s.fresh = false
+	}
+	if !s.ok {
+		return fmt.Sprintf("SSD  SMART occupato da un altro processo (0x%x)", uint32(s.err))
+	}
+	month := "mese n/d" // storico ancora sotto un giorno
+	if u, approx, ok := chidaMonthly(s.hist, ssdSnap{time.Now().Unix(), uint64(s.s.written)}); ok {
+		month = "mese " + map[bool]string{true: "~"}[approx] + formatBytesDecimal(u*ssdUnit, "auto")
+	}
+	line1 := fmt.Sprintf("SSD  vita residua %d%% · scritti %s · %s",
+		max(0, 100-int(s.s.used)), formatBytesDecimal(float64(s.s.written)*ssdUnit, "auto"), month)
+	return line1 + "\n" + chidaSMARTHealth(int(s.s.warn), int(s.s.spare), int(s.s.thr), uint64(s.s.media))
+}
+
+// chidaSMARTHealth: Critical Warning, Media and Data Integrity Errors e Available Spare,
+// "OK" o il problema in arancione.
+func chidaSMARTHealth(warn, spare, thr int, media uint64) string {
+	bad := func(s string) string { return "[" + s + "](fg:" + chidaOrange + ")" }
+	cw := "avvisi OK"
+	if warn != 0 {
+		var why []string
+		for i, n := range []string{"riserva sotto soglia", "temperatura", "affidabilità ridotta", "sola lettura", "backup memoria volatile"} {
+			if warn&(1<<i) != 0 {
+				why = append(why, n)
+			}
+		}
+		if len(why) == 0 {
+			why = []string{fmt.Sprintf("0x%02x", warn)}
+		}
+		cw = bad("avviso critico: " + strings.Join(why, ", "))
+	}
+	me := "errori OK"
+	if media > 0 {
+		me = bad(fmt.Sprintf("errori integrità: %d", media))
+	}
+	sp := "riserva OK"
+	if spare < thr {
+		sp = bad(fmt.Sprintf("riserva %d%% < soglia %d%%", spare, thr))
+	}
+	return "SMART  " + cw + " · " + me + " · " + sp
+}
+
+const chidaOrange = "#ffaf5f"
+
+// chidaRecordSnap tiene al massimo una foto al giorno per 400 giorni in ssd_history.json.
+// Gli errori di file si ignorano: senza storico manca solo il valore mensile.
+func chidaRecordSnap(hist []ssdSnap, now ssdSnap) []ssdSnap {
+	path := filepath.Join(mactopStateDir(), "ssd_history.json")
+	if hist == nil {
+		if b, err := os.ReadFile(path); err == nil {
+			_ = json.Unmarshal(b, &hist)
+		}
+	}
+	if n := len(hist); n > 0 && now.W < hist[n-1].W {
+		hist = nil // contatore calato: storico di un altro disco
+	}
+	if n := len(hist); n > 0 && now.T-hist[n-1].T < 86400 {
+		return hist
+	}
+	hist = append(hist, now)
+	for len(hist) > 0 && now.T-hist[0].T > 400*86400 {
+		hist = hist[1:]
+	}
+	if b, err := json.Marshal(hist); err == nil && os.MkdirAll(filepath.Dir(path), 0755) == nil {
+		_ = os.WriteFile(path, b, 0644)
+	}
+	return hist
+}
+
+// chidaMonthly: unità scritte negli ultimi 30 giorni. Esatte se c'è una foto di 30-31 giorni fa,
+// altrimenti (~) la differenza con la foto più vicina ai 30 giorni scalata a 30 giorni.
+func chidaMonthly(hist []ssdSnap, now ssdSnap) (units float64, approx, ok bool) {
+	const day, month = 86400, 30 * 86400
+	ref := -1
+	for i := len(hist) - 1; i >= 0; i-- {
+		if now.T-hist[i].T >= month {
+			ref = i
+			break
+		}
+	}
+	if ref < 0 && len(hist) > 0 && now.T-hist[0].T >= day {
+		ref = 0
+	}
+	if ref < 0 || now.W < hist[ref].W {
+		return 0, false, false
+	}
+	age := now.T - hist[ref].T
+	units = float64(now.W - hist[ref].W)
+	if age <= month+day && age >= month {
+		return units, false, true
+	}
+	return units * month / float64(age), true, true
 }

@@ -31,8 +31,8 @@ git push --force-with-lease origin layout-chida                                 
 
 ## Regola principale: non toccare i file upstream
 
-Il layout vive solo in `internal/app/layout_chida.go` e si registra da solo in `init()`
-(`layoutOrder` in testa, `namedLayoutSetters`). Diff contro upstream = solo quel file + questo.
+Il layout vive solo in `internal/app/layout_chida.go` (test in `layout_chida_test.go`) e si registra da solo in `init()`
+(`layoutOrder` in testa, `namedLayoutSetters`). Diff contro upstream = solo quei file + questo (+ `install-chida.sh`).
 Se serve cambiare comportamento upstream, preferire un wrapper nel nostro file.
 
 ## Layout `chida` (primo dell'elenco, tasto `l`)
@@ -45,8 +45,8 @@ CPU   grafico storico   1.25/8               Processi                     0.68
 GPU   grafico storico   1.25/8
 DRAM  lettura/scrittura 1.0/8
 MEM   usata+swap+GPU    1.5/8
-Network & Disk          1.0/8
-Power | sparkline watt  2.0/8                Ventole | Temperature        0.32
+Network & Disk + SSD    1.5/8
+Power | sparkline watt  1.5/8                Ventole | Temperature        0.32
 ```
 
 - **CPU/GPU**: `cpuHistoryChart`/`gpuHistoryChart` con il titolo preso da `cpuGauge.Title`/`gpuGauge.Title`
@@ -62,6 +62,14 @@ Power | sparkline watt  2.0/8                Ventole | Temperature        0.32
 - **Temperature**: prima riga con i massimi usati da fanboost (CPU `Tp*`/`Te*`, GPU `Tg*`, MEM `Tm*`,
   SSD da NVMe `Nv*`, BAT `TB0T/TB1T/TB2T`), poi `buildGroupedTempLines` come nel layout fan.
   Il gruppo "SSD" di upstream sono chiavi `TS*`, non l'SSD: il valore giusto è NVMe.
+- **SSD** (2 righe in fondo a Network & Disk, wrapper `chidaNetSSD`): `vita residua` (100 − Percentage Used),
+  `scritti` (Data Units Written × 512000 B), `mese` (scritture ultimi 30 giorni, `~` se stimate), poi
+  Critical Warning / Media Errors / Available Spare con `OK` o il problema in arancione (`#ffaf5f`).
+  SMART letto via IOKit `NVMeSMARTLib.plugin` sul nodo `NVMe SMART Capable` (come smartctl): **non serve sudo**.
+- **Storico SSD**: `ssd_history.json` in `mactopStateDir()` (`~/.mactop/`), una foto `{t, w}` al giorno, 400 giorni.
+  Mese = differenza con la foto più recente di almeno 30 giorni (esatto se 30–31 giorni, altrimenti scalato a 30 giorni
+  con `~`); senza foto di 30 giorni usa la più vecchia di almeno 1 giorno (`~`); sotto 1 giorno `n/d`.
+  Il contatore è cumulativo, quindi i periodi con mactop chiuso non perdono scritture.
 
 ## Dettagli implementativi
 
@@ -70,6 +78,10 @@ Power | sparkline watt  2.0/8                Ventole | Temperature        0.32
 - `addGPUMem` (hook `extra` di `tailChart`): upstream riscrive `Data` con 2 serie a ogni campione, quindi
   "2 serie" = campione nuovo: si legge la GPU una volta, si aggiunge alla storia, all'etichetta e al titolo.
 - `textPanel`: rigenera titolo e testo a ogni Draw, con lo stile del pannello rete (segue il tema).
+- **Bug upstream SMART**: `readNVMeSMARTTemps` (`ioreport.m`) fa `Release` del plugin senza `IODestroyPlugInInterface`;
+  il plugin accetta una sola connessione, quindi dopo la prima lettura resta occupato (`0xe00002be`) per tutti
+  finché mactop è aperto (anche smartctl e la temperatura `Nv*` di upstream restano ferme). Workaround: `chidaSSDRead()`
+  in `init()`, prima di upstream; poi riprova ogni minuto e tiene gli ultimi valori. Candidato a PR upstream.
 - Fan e sensori sono campionati sempre da upstream (`lastCPUMetrics.Fans`, `.TempSensors`), anche fuori dal layout fan.
 
 ## Build e prova
